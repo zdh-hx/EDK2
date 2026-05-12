@@ -135,6 +135,22 @@ GLOBAL_REMOVE_IF_UNREFERENCED CONST CHAR8  *mGcdAllocationTypeNames[] = {
 };
 
 /**
+  Calculate total memory bin size needed.
+
+  @param BinTop The top address of the memory bins. This is an optional parameter.
+                If non-zero, alignment requirements will be considered in the calculation.
+  @param MemoryTypeInformation The memory type information array.
+
+  @return The total memory bin size needed.
+
+**/
+UINT64
+CalculateTotalMemoryBinSizeNeeded (
+  IN UINTN                        BinTop,
+  IN EFI_MEMORY_TYPE_INFORMATION  *MemoryTypeInformation
+  );
+
+/**
   Dump the entire contents if the GCD Memory Space Map using DEBUG() macros when
   PcdDebugPrintErrorLevel has the DEBUG_GCD bit set.
 
@@ -2165,25 +2181,56 @@ CoreConvertResourceDescriptorHobAttributesToCapabilities (
 }
 
 /**
-  Calculate total memory bin size neeeded.
+  Calculate total memory bin size needed.
 
-  @return The total memory bin size neeeded.
+  @param BinTop The top address of the memory bins. This is an optional parameter.
+                If non-zero, alignment requirements will be considered in the calculation.
+  @param MemoryTypeInformation The memory type information array.
+
+  @return The total memory bin size needed.
 
 **/
 UINT64
 CalculateTotalMemoryBinSizeNeeded (
-  VOID
+  IN UINTN                        BinTop,
+  IN EFI_MEMORY_TYPE_INFORMATION  *MemoryTypeInformation
   )
 {
   UINTN   Index;
   UINT64  TotalSize;
+  UINTN   Granularity;
+
+  if (MemoryTypeInformation == NULL) {
+    DEBUG ((DEBUG_ERROR, "%a: Invalid parameter(s)\n", __func__));
+    ASSERT (FALSE);
+    return 0;
+  }
 
   //
-  // Loop through each memory type in the order specified by the gMemoryTypeInformation[] array
+  // Loop through each memory type in the order specified by the MemoryTypeInformation[] array
   //
   TotalSize = 0;
-  for (Index = 0; gMemoryTypeInformation[Index].Type != EfiMaxMemoryType; Index++) {
-    TotalSize += LShiftU64 (gMemoryTypeInformation[Index].NumberOfPages, EFI_PAGE_SHIFT);
+  for (Index = 0; MemoryTypeInformation[Index].Type != EfiMaxMemoryType; Index++) {
+    Granularity = DEFAULT_PAGE_ALLOCATION_GRANULARITY;
+    if ((MemoryTypeInformation[Index].Type == EfiReservedMemoryType) ||
+        (MemoryTypeInformation[Index].Type == EfiACPIMemoryNVS) ||
+        (MemoryTypeInformation[Index].Type == EfiRuntimeServicesCode) ||
+        (MemoryTypeInformation[Index].Type == EfiRuntimeServicesData))
+    {
+      Granularity = RUNTIME_PAGE_ALLOCATION_GRANULARITY;
+    }
+
+    // MemoryTypeInformation[Index].NumberOfPages is already aligned to the allocation granularity
+    TotalSize += LShiftU64 (MemoryTypeInformation[Index].NumberOfPages, EFI_PAGE_SHIFT);
+
+    // BinTop is optional
+    if (BinTop == 0) {
+      continue;
+    }
+
+    BinTop    -= (UINTN)LShiftU64 (MemoryTypeInformation[Index].NumberOfPages, EFI_PAGE_SHIFT);
+    TotalSize += (BinTop & (Granularity - 1));
+    BinTop    &= ~(Granularity - 1);
   }
 
   return TotalSize;
@@ -2363,7 +2410,7 @@ CoreInitializeMemoryServices (
           continue;
         }
 
-        if (ResourceHob->ResourceLength >= CalculateTotalMemoryBinSizeNeeded ()) {
+        if (ResourceHob->ResourceLength >= CalculateTotalMemoryBinSizeNeeded ((UINTN)(ResourceHob->PhysicalStart + ResourceHob->ResourceLength), gMemoryTypeInformation)) {
           MemoryTypeInformationResourceHob = ResourceHob;
         }
       }
@@ -2377,7 +2424,7 @@ CoreInitializeMemoryServices (
   //
   // Include the total memory bin size needed to make sure memory bin could be allocated successfully.
   //
-  MinimalMemorySizeNeeded = MINIMUM_INITIAL_MEMORY_SIZE + CalculateTotalMemoryBinSizeNeeded ();
+  MinimalMemorySizeNeeded = MINIMUM_INITIAL_MEMORY_SIZE + CalculateTotalMemoryBinSizeNeeded (0, gMemoryTypeInformation);
 
   //
   // Find the Resource Descriptor HOB that contains PHIT range EfiFreeMemoryBottom..EfiFreeMemoryTop
